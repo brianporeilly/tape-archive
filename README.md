@@ -112,9 +112,11 @@ MB/s; the default is `50`, and `0` turns both off:
   `TAPE_SPEED_TEST_SECS` (default 20 s) in directory order, small files included. If the
   rate is below the minimum, it fails without touching the tape. Skip it for one run with
   `--no-speed-check`. Set `TAPE_SPEED_CHECK=warn` to only log a warning, or `off` to disable
-  it. Recently read data may be cached, which makes the result optimistic, and a source
-  smaller than the test window isn't judged.
-- **During the copy.** rsync's transfer rate is watched. A warning is logged when it stays
+  it. Recently read data may be cached, which makes the result optimistic; `--exclude`
+  patterns aren't applied to the test; and a source smaller than the test window isn't
+  judged. Read errors during the test (e.g. root squash) are logged.
+- **During the copy.** Throughput is measured from rsync's progress output over 5-second
+  windows, with stalls counted as slow. A warning is logged when it stays
   below the minimum for `TAPE_SLOW_WARN_SECS` (default 60 s; repeated at most every
   10 minutes), and a summary at the end says how long it was slow. When not on a terminal
   (systemd), progress is logged every `TAPE_PROGRESS_SECS` (default 60 s) instead of
@@ -125,8 +127,8 @@ If the source can't keep up:
 - **Many small files** are the usual cause: each file costs an NFS round trip and an LTFS
   index entry. Archiving a tarball of small-file trees is faster and kinder to the drive.
 - **Raise the LTFS write cache.** It is only 50 MiB by default (about 0.4 s at LTO-5 speed).
-  `LTFS_OPTS=max_pool_size=4096,min_pool_size=1024` uses 1–4 GiB of RAM (cache objects are
-  1 MiB) to ride out short slow patches.
+  `LTFS_OPTS=max_pool_size=4096,min_pool_size=1024` (sizes in MiB) uses 1–4 GiB of RAM to
+  ride out short slow patches.
 - **Stage to local disk** on the tape host first, then archive from there.
 
 ## Scheduling
