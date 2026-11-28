@@ -11,12 +11,20 @@ LTFS_BIN="${LTFS_BIN:-ltfs}"
 MKLTFS_BIN="${MKLTFS_BIN:-}"
 LTFS_OPTS="${LTFS_OPTS:-}"          # extra "-o" options, e.g. "noatime"
 RSYNC_EXTRA="${RSYNC_EXTRA:-}"      # extra rsync args
+# Throughput guard against shoe-shining. Rates are decimal MB/s (as on drive
+# datasheets); TAPE_MIN_RATE=0 disables both the pre-check and the warnings.
+TAPE_MIN_RATE="${TAPE_MIN_RATE:-50}"
+TAPE_SPEED_CHECK="${TAPE_SPEED_CHECK:-fail}"      # fail | warn | off
+TAPE_SPEED_TEST_SECS="${TAPE_SPEED_TEST_SECS:-20}"
+TAPE_SLOW_WARN_SECS="${TAPE_SLOW_WARN_SECS:-60}"  # sustained slowness before warning
+TAPE_PROGRESS_SECS="${TAPE_PROGRESS_SECS:-60}"    # progress line interval when not on a tty
 
 log()  { printf '%s %s\n' "$(date '+%F %T')" "$*" >&2; }
 die()  { log "ERROR: $*"; exit 1; }
 
 MOUNTED_BY_US=0
 CHILD_PID=""
+MON_PID=""
 
 usage() {
   cat <<EOF
@@ -33,6 +41,7 @@ Commands:
       --exclude PATTERN      rsync exclude (repeatable)
       --no-space-check       Skip the free-space check
       --allow-empty          Don't fail when TAPE_SOURCE is empty
+      --no-speed-check       Skip the source read-speed pre-check
   ls [PATH]                  Mount read-only and list tape contents
   shell                      Mount the tape and open an interactive shell;
                              tape is cleanly unmounted when you exit
@@ -42,6 +51,8 @@ Commands:
 Environment:
   TAPE_DEVICE=$TAPE_DEVICE  TAPE_MOUNT=$TAPE_MOUNT  TAPE_SOURCE=$TAPE_SOURCE
   LTFS_OPTS, RSYNC_EXTRA, MKLTFS_BIN, LTFS_BIN
+  TAPE_MIN_RATE=$TAPE_MIN_RATE (MB/s, 0 = off)  TAPE_SPEED_CHECK=$TAPE_SPEED_CHECK (fail|warn|off)
+  TAPE_SPEED_TEST_SECS=$TAPE_SPEED_TEST_SECS  TAPE_SLOW_WARN_SECS=$TAPE_SLOW_WARN_SECS  TAPE_PROGRESS_SECS=$TAPE_PROGRESS_SECS
 
 Any unrecognised command is executed as-is (e.g. 'tapectl ltfs -o device_list').
 EOF
@@ -73,11 +84,21 @@ unmount_tape() {
   is_mounted || return 0
   log "Unmounting (flushing index to tape, do not interrupt)..."
   sync || true
-  if ! fusermount -u "$TAPE_MOUNT" 2>/dev/null && ! fusermount3 -u "$TAPE_MOUNT" 2>/dev/null; then
-    umount "$TAPE_MOUNT" || { log "ERROR: unmount failed; tape index may not be written"; return 1; }
-  fi
-  # Wait for the ltfs process to finish writing the index
+  # Retry while busy: after an interrupt, rsync's child processes can still
+  # hold files open on the tape for a moment.
   local i
+  for ((i = 0; ; i++)); do
+    fusermount -u "$TAPE_MOUNT" 2>/dev/null && break
+    fusermount3 -u "$TAPE_MOUNT" 2>/dev/null && break
+    umount "$TAPE_MOUNT" 2>/dev/null && break
+    if (( i >= 30 )); then
+      umount "$TAPE_MOUNT" || true
+      log "ERROR: unmount failed; tape index may not be written"
+      return 1
+    fi
+    sleep 1
+  done
+  # Wait for the ltfs process to finish writing the index
   for ((i = 0; i < 600; i++)); do
     pgrep -x "$(basename "$LTFS_BIN")" >/dev/null 2>&1 || { log "Unmounted."; return 0; }
     sleep 1
@@ -105,14 +126,108 @@ cleanup() {
     kill "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
   fi
+  # rsync forks; wait for all of its processes to let go of the tape
+  local i
+  for ((i = 0; i < 60; i++)); do
+    pgrep -x rsync >/dev/null 2>&1 || break
+    sleep 1
+  done
+  # If interrupted mid-copy, this shell's stdout is still the monitor's FIFO;
+  # restore it so the monitor sees EOF, then let it print its summary.
+  if [[ -n "$MON_PID" ]]; then
+    exec 1>&9
+    wait "$MON_PID" 2>/dev/null || true
+  fi
   unmount_tape || { [[ $rc -ne 0 ]] || rc=1; }
   exit "$rc"
 }
+
+# Keep a copy of the original stdout for cleanup()
+exec 9>&1
 
 # Always try to cleanly unmount, including on Ctrl-C / SIGTERM (podman stop)
 trap 'cleanup' EXIT
 trap 'log "Interrupted"; exit 130' INT
 trap 'log "Terminated"; exit 143' TERM
+
+# Read the source for up to TAPE_SPEED_TEST_SECS (in directory order, small
+# files included, so per-file overhead counts) and compare with TAPE_MIN_RATE.
+# Runs before the tape is mounted, so a slow source costs no tape motion.
+check_source_speed() {
+  local secs="$TAPE_SPEED_TEST_SECS" start end ms bytes rate
+  log "Measuring source read speed for up to ${secs}s (skip with --no-speed-check)..."
+  start=$(date +%s%N)
+  bytes=$( { timeout "$secs" find "$TAPE_SOURCE" -type f -exec cat -- {} + 2>/dev/null || true; } | wc -c)
+  end=$(date +%s%N)
+  ms=$(( (end - start) / 1000000 )); (( ms > 0 )) || ms=1
+  rate=$(awk -v b="$bytes" -v ms="$ms" 'BEGIN { printf "%.1f", b / ms / 1000 }')
+  if (( ms < secs * 1000 - 500 )); then
+    log "Read the whole source ($bytes bytes) in $((ms / 1000))s ($rate MB/s); too small to judge, continuing"
+    return 0
+  fi
+  if awk -v r="$rate" -v m="$TAPE_MIN_RATE" 'BEGIN { exit !(r >= m) }'; then
+    log "Source read speed: $rate MB/s (minimum $TAPE_MIN_RATE MB/s): OK"
+    return 0
+  fi
+  local msg="source read speed $rate MB/s is below TAPE_MIN_RATE=$TAPE_MIN_RATE MB/s; the drive would shoe-shine"
+  if [[ "$TAPE_SPEED_CHECK" == warn ]]; then
+    log "WARNING: $msg (continuing because TAPE_SPEED_CHECK=warn)"
+  else
+    die "$msg. Stage the data on fast local disk, or override with --no-speed-check / TAPE_SPEED_CHECK=warn"
+  fi
+}
+
+# Filter for rsync's --info=progress2 output on stdin. Passes file lines through,
+# redraws progress on a tty (or prints it every TAPE_PROGRESS_SECS otherwise),
+# warns when the transfer rate stays below TAPE_MIN_RATE, and prints a summary.
+monitor_rsync() {
+  local tty=0
+  [[ -t 1 ]] && tty=1
+  gawk -v min_mb="$TAPE_MIN_RATE" -v warn_after="$TAPE_SLOW_WARN_SECS" \
+       -v every="$TAPE_PROGRESS_SECS" -v tty="$tty" '
+    function warn(msg) {
+      printf "%s WARNING: %s\n", strftime("%F %T"), msg > "/dev/stderr"; fflush("/dev/stderr")
+    }
+    BEGIN {
+      RS = "[\r\n]"
+      min = min_mb * 1000000
+      mult["B"] = 1; mult["kB"] = 1024; mult["MB"] = 1048576; mult["GB"] = 1073741824; mult["TB"] = 1099511627776
+      last_warn = -1e9
+    }
+    $0 == "" { next }
+    match($0, /^ *[0-9.,]+[A-Za-z]* +[0-9]+% +([0-9.]+)([kMGT]?B)\/s/, m) {
+      now = systime()
+      if (!started) { started = now; prev = now }
+      dt = now - prev; prev = now
+      # rsync prints binary units ("MB" = MiB)
+      rate = m[1] * mult[m[2]]
+      if (min > 0 && rate < min) {
+        slow += dt; total_slow += dt
+        if (slow >= warn_after && now - last_warn >= 600) {
+          warn(sprintf("transfer rate %.1f MB/s has been below %s MB/s for %ds; the drive is likely shoe-shining (slow source, or many small files)", rate / 1000000, min_mb, slow))
+          last_warn = now
+        }
+      } else {
+        slow = 0
+      }
+      if (tty) {
+        printf "\r%s", $0; inprog = 1
+      } else if ((now - last_print >= every || $0 ~ /to-chk=0\//) && $0 != last_line) {
+        print; last_print = now; last_line = $0
+      }
+      fflush(); next
+    }
+    {
+      if (inprog) { printf "\n"; inprog = 0 }
+      print; fflush()
+    }
+    END {
+      if (inprog) printf "\n"
+      if (min > 0 && started && total_slow > 0) {
+        warn(sprintf("transfer rate was below %s MB/s for %ds of %ds (%d%%)", min_mb, total_slow, prev - started, 100 * total_slow / ((prev - started) > 0 ? prev - started : 1)))
+      }
+    }'
+}
 
 cmd_devices() { "$LTFS_BIN" -o device_list; }
 
@@ -145,7 +260,7 @@ cmd_format() {
 }
 
 cmd_archive() {
-  local dest verify=0 dry=0 space=1 allow_empty=0
+  local dest verify=0 dry=0 space=1 allow_empty=0 speed=1
   dest="archive-$(date +%Y%m%d-%H%M%S)"
   local excludes=()
   while [[ $# -gt 0 ]]; do
@@ -156,6 +271,7 @@ cmd_archive() {
       --exclude) excludes+=(--exclude "${2:?--exclude needs a value}"); shift ;;
       --no-space-check) space=0 ;;
       --allow-empty) allow_empty=1 ;;
+      --no-speed-check) speed=0 ;;
       *) die "unknown archive option: $1" ;;
     esac
     shift
@@ -166,6 +282,12 @@ cmd_archive() {
   # "successfully" archive nothing.
   if [[ $allow_empty -eq 0 && -z "$(find "$TAPE_SOURCE" -mindepth 1 -print -quit)" ]]; then
     die "source $TAPE_SOURCE is empty (is the NFS/SMB share mounted?); use --allow-empty to override"
+  fi
+  [[ "$TAPE_MIN_RATE" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "TAPE_MIN_RATE must be a number (MB/s)"
+  case "$TAPE_SPEED_CHECK" in fail|warn|off) ;; *) die "TAPE_SPEED_CHECK must be fail, warn or off" ;; esac
+  if [[ $speed -eq 1 && $dry -eq 0 && "$TAPE_SPEED_CHECK" != off ]] \
+     && awk -v m="$TAPE_MIN_RATE" 'BEGIN { exit !(m > 0) }'; then
+    check_source_speed
   fi
 
   mount_tape
@@ -191,7 +313,16 @@ cmd_archive() {
 
   [[ $dry -eq 1 ]] || mkdir -p "$target"
   log "Copying $TAPE_SOURCE/ -> tape:/$dest/"
-  run_interruptible "${rs[@]}" "$TAPE_SOURCE"/ "$target"/
+  # rsync writes to a FIFO read by the monitor (rather than a pipe) so that
+  # CHILD_PID stays in this shell and SIGTERM still reaches rsync.
+  local fifo_dir; fifo_dir=$(mktemp -d)
+  mkfifo "$fifo_dir/out"
+  monitor_rsync <"$fifo_dir/out" &
+  MON_PID=$!
+  run_interruptible "${rs[@]}" "$TAPE_SOURCE"/ "$target"/ >"$fifo_dir/out"
+  wait "$MON_PID" || true
+  MON_PID=""
+  rm -rf "$fifo_dir"
 
   if [[ $verify -eq 1 && $dry -eq 0 ]]; then
     log "Verifying checksums (reads everything back from tape)..."

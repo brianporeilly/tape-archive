@@ -92,6 +92,43 @@ Things to get right:
 - **Automounts.** A share that autofs mounts after the container starts won't appear inside
   it (the bind mount would need `rslave` propagation). Use a static mount.
 
+## Throughput and shoe-shining
+
+An LTO drive has to be fed at least its minimum speed-matched rate. Below that it stops,
+rewinds and restarts repeatedly ("shoe-shining"), which is slow and wears the tape and
+heads. The floor is roughly a third of native speed; check your drive's datasheet:
+
+| Generation | Native MB/s | Approx. minimum MB/s |
+|------------|-------------|----------------------|
+| LTO-5      | 140         | 40–50                |
+| LTO-6      | 160         | 40–55                |
+| LTO-7      | 300         | 80–100               |
+| LTO-8      | 360         | ~110                 |
+
+`tapectl archive` guards against this in two ways. Both use `TAPE_MIN_RATE`, in decimal
+MB/s; the default is `50`, and `0` turns both off:
+
+- **Pre-check.** Before the tape is mounted, it reads the source for
+  `TAPE_SPEED_TEST_SECS` (default 20 s) in directory order, small files included. If the
+  rate is below the minimum, it fails without touching the tape. Skip it for one run with
+  `--no-speed-check`. Set `TAPE_SPEED_CHECK=warn` to only log a warning, or `off` to disable
+  it. Recently read data may be cached, which makes the result optimistic, and a source
+  smaller than the test window isn't judged.
+- **During the copy.** rsync's transfer rate is watched. A warning is logged when it stays
+  below the minimum for `TAPE_SLOW_WARN_SECS` (default 60 s; repeated at most every
+  10 minutes), and a summary at the end says how long it was slow. When not on a terminal
+  (systemd), progress is logged every `TAPE_PROGRESS_SECS` (default 60 s) instead of
+  continuously.
+
+If the source can't keep up:
+
+- **Many small files** are the usual cause: each file costs an NFS round trip and an LTFS
+  index entry. Archiving a tarball of small-file trees is faster and kinder to the drive.
+- **Raise the LTFS write cache.** It is only 50 MiB by default (about 0.4 s at LTO-5 speed).
+  `LTFS_OPTS=max_pool_size=4096,min_pool_size=1024` uses 1–4 GiB of RAM (cache objects are
+  1 MiB) to ride out short slow patches.
+- **Stage to local disk** on the tape host first, then archive from there.
+
 ## Scheduling
 
 ```sh

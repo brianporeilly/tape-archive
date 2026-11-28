@@ -55,7 +55,8 @@ args=(run --rm --name tape-archive
 [[ -t 0 && -t 1 ]] && args+=(-it)
 
 # Pass through optional tuning variables if set
-for v in LTFS_OPTS RSYNC_EXTRA MKLTFS_BIN; do
+for v in LTFS_OPTS RSYNC_EXTRA MKLTFS_BIN TAPE_MIN_RATE TAPE_SPEED_CHECK \
+         TAPE_SPEED_TEST_SECS TAPE_SLOW_WARN_SECS TAPE_PROGRESS_SECS; do
   [[ -n "${!v:-}" ]] && args+=(-e "$v=${!v}")
 done
 
