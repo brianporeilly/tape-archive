@@ -2,7 +2,8 @@
 Description=Archive data to LTO tape via LTFS
 After=network-online.target
 Wants=network-online.target
-# If the source is a host NFS mount, uncomment and adjust:
+# If the source is a host NFS mount, uncomment and adjust (and consider
+# TAPE_REQUIRE_MOUNT=1 in /etc/tape-archive.env as a second guard):
 # RequiresMountsFor=/var/mnt/nfs-source
 
 [Service]

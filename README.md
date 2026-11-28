@@ -55,20 +55,42 @@ tape-archive raw                               # shell, no auto-mount (run ltfs 
 TAPE_SOURCE=/var/mnt/other tape-archive archive
 ```
 
-## NFS sources
+## NFS / SMB sources (tape drive on a different host)
 
-Either mount NFS on the host and point `TAPE_SOURCE` at it:
+The container only sees a bind mount, so it doesn't matter what filesystem is behind
+`TAPE_SOURCE`. Mount the share on the tape host and point `TAPE_SOURCE` at it. Use a
+static mount (fstab or a systemd `.mount` unit), not an automount:
 
 ```sh
-sudo mount -t nfs -o ro nas:/export/data /var/mnt/nfs-source
+sudo mount -t nfs -o ro,nfsvers=4.2 nas:/export/data /var/mnt/nfs-source
 ```
 
-or let podman manage it as a named volume (then `TAPE_SOURCE=nfs-source`):
+or let podman mount it as a named volume when the container starts (then
+`TAPE_SOURCE=nfs-source`):
 
 ```sh
 sudo podman volume create --driver local \
-  -o type=nfs -o o=addr=nas.example.lan,ro,nfsvers=4 -o device=:/export/data nfs-source
+  -o type=nfs -o o=addr=nas.example.lan,ro,nfsvers=4.2 -o device=:/export/data nfs-source
 ```
+
+Don't mount NFS inside the image itself: it needs more privileges and adds nothing over
+the podman volume.
+
+Things to get right:
+
+- **Root squash.** The container runs as root, which most NFS servers map to `nobody`, so
+  files that aren't world-readable fail to copy (rsync exits non-zero and the run fails).
+  Export the share read-only without root squash, restricted to the tape host:
+  `/export/data  tapehost.lan(ro,no_root_squash)`. On ZFS:
+  `zfs set sharenfs='ro=@10.0.0.5/32,no_root_squash' pool/data`.
+- **Mount ordering.** If the share isn't mounted, the mount point is just an empty
+  directory. `tapectl archive` refuses an empty source (`--allow-empty` overrides).
+  Also set `RequiresMountsFor=` in `tape-archive.service`, and/or
+  `TAPE_REQUIRE_MOUNT=1` in `/etc/tape-archive.env` so the wrapper refuses to archive
+  unless `TAPE_SOURCE` is a mount point. Set it to a path instead of `1` when `TAPE_SOURCE`
+  is a subdirectory of the share.
+- **Automounts.** A share that autofs mounts after the container starts won't appear inside
+  it (the bind mount would need `rslave` propagation). Use a static mount.
 
 ## Scheduling
 

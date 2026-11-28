@@ -12,6 +12,9 @@
 #   TAPE_IMAGE   image to run            (default ghcr.io/brianporeilly/tape-archive:latest)
 #   TAPE_DEVICE  sg device on the host   (default /dev/sg1)
 #   TAPE_SOURCE  host dir, NFS mount, or podman volume name to archive
+#   TAPE_REQUIRE_MOUNT  refuse to run 'archive' unless this host path is a
+#                mount point; "1" means TAPE_SOURCE itself (guards against
+#                archiving an empty dir when the NFS share isn't mounted)
 set -euo pipefail
 
 # Variables already set in the environment win over the env file
@@ -27,6 +30,20 @@ fi
 TAPE_IMAGE="${TAPE_IMAGE:-ghcr.io/brianporeilly/tape-archive:latest}"
 TAPE_DEVICE="${TAPE_DEVICE:-/dev/sg1}"
 TAPE_SOURCE="${TAPE_SOURCE:-}"
+TAPE_REQUIRE_MOUNT="${TAPE_REQUIRE_MOUNT:-}"
+
+if [[ -n "$TAPE_REQUIRE_MOUNT" && "${1:-}" == archive ]]; then
+  mp="$TAPE_REQUIRE_MOUNT"
+  [[ "$mp" == 1 ]] && mp="$TAPE_SOURCE"
+  if [[ "$mp" != /* ]]; then
+    echo "tape-archive: TAPE_REQUIRE_MOUNT must be an absolute path, or 1 with an absolute TAPE_SOURCE" >&2
+    exit 1
+  fi
+  if ! mountpoint -q "$mp"; then
+    echo "tape-archive: $mp is not a mount point (NFS/SMB share not mounted?); refusing to archive" >&2
+    exit 1
+  fi
+fi
 
 args=(run --rm --name tape-archive
       --device "$TAPE_DEVICE" --device /dev/fuse

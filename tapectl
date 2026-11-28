@@ -32,6 +32,7 @@ Commands:
       --dry-run              Show what rsync would do, write nothing
       --exclude PATTERN      rsync exclude (repeatable)
       --no-space-check       Skip the free-space check
+      --allow-empty          Don't fail when TAPE_SOURCE is empty
   ls [PATH]                  Mount read-only and list tape contents
   shell                      Mount the tape and open an interactive shell;
                              tape is cleanly unmounted when you exit
@@ -144,7 +145,7 @@ cmd_format() {
 }
 
 cmd_archive() {
-  local dest verify=0 dry=0 space=1
+  local dest verify=0 dry=0 space=1 allow_empty=0
   dest="archive-$(date +%Y%m%d-%H%M%S)"
   local excludes=()
   while [[ $# -gt 0 ]]; do
@@ -154,12 +155,18 @@ cmd_archive() {
       --dry-run) dry=1 ;;
       --exclude) excludes+=(--exclude "${2:?--exclude needs a value}"); shift ;;
       --no-space-check) space=0 ;;
+      --allow-empty) allow_empty=1 ;;
       *) die "unknown archive option: $1" ;;
     esac
     shift
   done
   [[ -d "$TAPE_SOURCE" ]] || die "source $TAPE_SOURCE is not a directory (mount it with -v)"
   [[ "$dest" != /* && "$dest" != *..* ]] || die "--dest must be a simple relative name"
+  # An unmounted NFS/SMB mount point looks like an empty directory; don't
+  # "successfully" archive nothing.
+  if [[ $allow_empty -eq 0 && -z "$(find "$TAPE_SOURCE" -mindepth 1 -print -quit)" ]]; then
+    die "source $TAPE_SOURCE is empty (is the NFS/SMB share mounted?); use --allow-empty to override"
+  fi
 
   mount_tape
   local target="$TAPE_MOUNT/$dest"
