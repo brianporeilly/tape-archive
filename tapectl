@@ -11,12 +11,20 @@ LTFS_BIN="${LTFS_BIN:-ltfs}"
 MKLTFS_BIN="${MKLTFS_BIN:-}"
 LTFS_OPTS="${LTFS_OPTS:-}"          # extra "-o" options, e.g. "noatime"
 RSYNC_EXTRA="${RSYNC_EXTRA:-}"      # extra rsync args
+# Throughput guard against shoe-shining. Rates are decimal MB/s (as on drive
+# datasheets); TAPE_MIN_RATE=0 disables both the pre-check and the warnings.
+TAPE_MIN_RATE="${TAPE_MIN_RATE:-50}"
+TAPE_SPEED_CHECK="${TAPE_SPEED_CHECK:-fail}"      # fail | warn | off
+TAPE_SPEED_TEST_SECS="${TAPE_SPEED_TEST_SECS:-20}"
+TAPE_SLOW_WARN_SECS="${TAPE_SLOW_WARN_SECS:-60}"  # sustained slowness before warning
+TAPE_PROGRESS_SECS="${TAPE_PROGRESS_SECS:-60}"    # progress line interval when not on a tty
 
 log()  { printf '%s %s\n' "$(date '+%F %T')" "$*" >&2; }
 die()  { log "ERROR: $*"; exit 1; }
 
 MOUNTED_BY_US=0
 CHILD_PID=""
+MON_PID=""
 
 usage() {
   cat <<EOF
@@ -32,6 +40,8 @@ Commands:
       --dry-run              Show what rsync would do, write nothing
       --exclude PATTERN      rsync exclude (repeatable)
       --no-space-check       Skip the free-space check
+      --allow-empty          Don't fail when TAPE_SOURCE is empty
+      --no-speed-check       Skip the source read-speed pre-check
   ls [PATH]                  Mount read-only and list tape contents
   shell                      Mount the tape and open an interactive shell;
                              tape is cleanly unmounted when you exit
@@ -41,6 +51,8 @@ Commands:
 Environment:
   TAPE_DEVICE=$TAPE_DEVICE  TAPE_MOUNT=$TAPE_MOUNT  TAPE_SOURCE=$TAPE_SOURCE
   LTFS_OPTS, RSYNC_EXTRA, MKLTFS_BIN, LTFS_BIN
+  TAPE_MIN_RATE=$TAPE_MIN_RATE (MB/s, 0 = off)  TAPE_SPEED_CHECK=$TAPE_SPEED_CHECK (fail|warn|off)
+  TAPE_SPEED_TEST_SECS=$TAPE_SPEED_TEST_SECS  TAPE_SLOW_WARN_SECS=$TAPE_SLOW_WARN_SECS  TAPE_PROGRESS_SECS=$TAPE_PROGRESS_SECS
 
 Any unrecognised command is executed as-is (e.g. 'tapectl ltfs -o device_list').
 EOF
@@ -57,7 +69,7 @@ mount_tape() {
   [[ -n "$ro" ]] && opts+=",ro"
   [[ -n "$LTFS_OPTS" ]] && opts+=",$LTFS_OPTS"
   log "Mounting $TAPE_DEVICE at $TAPE_MOUNT (this can take a minute while the tape loads)..."
-  "$LTFS_BIN" "$TAPE_MOUNT" -o "$opts" || die "mount failed (unformatted tape? try: tapectl format)"
+  "$LTFS_BIN" "$TAPE_MOUNT" -o "$opts" 9>&- || die "mount failed (unformatted tape? try: tapectl format)"
   local i
   for ((i = 0; i < 120; i++)); do
     is_mounted && { MOUNTED_BY_US=1; log "Mounted."; return 0; }
@@ -68,15 +80,28 @@ mount_tape() {
 
 unmount_tape() {
   [[ $MOUNTED_BY_US -eq 1 ]] || return 0
+  # Once started, the unmount must finish: a signal here would exit PID 1 and
+  # kill ltfs before it writes the index.
+  trap '' INT TERM
   MOUNTED_BY_US=0
   is_mounted || return 0
   log "Unmounting (flushing index to tape, do not interrupt)..."
   sync || true
-  if ! fusermount -u "$TAPE_MOUNT" 2>/dev/null && ! fusermount3 -u "$TAPE_MOUNT" 2>/dev/null; then
-    umount "$TAPE_MOUNT" || { log "ERROR: unmount failed; tape index may not be written"; return 1; }
-  fi
-  # Wait for the ltfs process to finish writing the index
+  # Retry while busy: after an interrupt, rsync's child processes can still
+  # hold files open on the tape for a moment.
   local i
+  for ((i = 0; ; i++)); do
+    fusermount -u "$TAPE_MOUNT" 2>/dev/null && break
+    fusermount3 -u "$TAPE_MOUNT" 2>/dev/null && break
+    umount "$TAPE_MOUNT" 2>/dev/null && break
+    if (( i >= 30 )); then
+      umount "$TAPE_MOUNT" || true
+      log "ERROR: unmount failed; tape index may not be written"
+      return 1
+    fi
+    sleep 1
+  done
+  # Wait for the ltfs process to finish writing the index
   for ((i = 0; i < 600; i++)); do
     pgrep -x "$(basename "$LTFS_BIN")" >/dev/null 2>&1 || { log "Unmounted."; return 0; }
     sleep 1
@@ -100,18 +125,151 @@ run_interruptible() {
 cleanup() {
   local rc=$?
   trap '' INT TERM
-  if [[ -n "$CHILD_PID" ]]; then
-    kill "$CHILD_PID" 2>/dev/null || true
-    wait "$CHILD_PID" 2>/dev/null || true
+  local i
+  [[ -z "$CHILD_PID" ]] || kill "$CHILD_PID" 2>/dev/null || true
+  # rsync forks; give all of its processes time to exit and let go of the
+  # tape, then SIGKILL them (a reader stuck on a hung NFS hard mount ignores
+  # SIGTERM). Bounded, so we always get to the unmount.
+  for ((i = 0; i < 30; i++)); do
+    pgrep -x rsync >/dev/null 2>&1 || break
+    sleep 1
+  done
+  if pgrep -x rsync >/dev/null 2>&1; then
+    log "rsync did not exit; killing it"
+    pkill -KILL -x rsync 2>/dev/null || true
+    for ((i = 0; i < 10; i++)); do
+      pgrep -x rsync >/dev/null 2>&1 || break
+      sleep 1
+    done
+  fi
+  [[ -z "$CHILD_PID" ]] || wait "$CHILD_PID" 2>/dev/null || true
+  # If interrupted mid-copy, this shell's stdout is still the monitor's FIFO;
+  # restore it so the monitor sees EOF and prints its summary. Bounded too: the
+  # monitor can be stuck opening the FIFO if we were interrupted before rsync
+  # started.
+  if [[ -n "$MON_PID" ]]; then
+    exec 1>&9
+    for ((i = 0; i < 10; i++)); do
+      kill -0 "$MON_PID" 2>/dev/null || break
+      sleep 1
+    done
+    kill "$MON_PID" 2>/dev/null || true
+    wait "$MON_PID" 2>/dev/null || true
   fi
   unmount_tape || { [[ $rc -ne 0 ]] || rc=1; }
   exit "$rc"
 }
 
+# Keep a copy of the original stdout for cleanup()
+exec 9>&1
+
 # Always try to cleanly unmount, including on Ctrl-C / SIGTERM (podman stop)
 trap 'cleanup' EXIT
 trap 'log "Interrupted"; exit 130' INT
 trap 'log "Terminated"; exit 143' TERM
+
+# Read the source for up to TAPE_SPEED_TEST_SECS (in directory order, small
+# files included, so per-file overhead counts) and compare with TAPE_MIN_RATE.
+# Runs before the tape is mounted, so a slow source costs no tape motion.
+check_source_speed() {
+  local secs="$TAPE_SPEED_TEST_SECS" start end ms bytes rate errs err_file
+  log "Measuring source read speed for up to ${secs}s (skip with --no-speed-check)..."
+  err_file=$(mktemp)
+  start=$(date +%s%N)
+  bytes=$( { timeout -k 5 "$secs" find "$TAPE_SOURCE" -type f -exec cat -- {} + 2>"$err_file" || true; } | wc -c)
+  end=$(date +%s%N)
+  errs=$(grep -c . "$err_file" || true)
+  if (( errs > 0 )); then
+    log "WARNING: $errs read error(s) during the speed test, e.g.: $(head -1 "$err_file")"
+    log "WARNING: unreadable files will fail the copy (NFS root squash?)"
+  fi
+  rm -f "$err_file"
+  ms=$(( (end - start) / 1000000 )); (( ms > 0 )) || ms=1
+  rate=$(awk -v b="$bytes" -v ms="$ms" 'BEGIN { printf "%.1f", b / ms / 1000 }')
+  if (( ms < secs * 1000 - 500 )); then
+    log "Read the whole source ($bytes bytes) in $((ms / 1000))s ($rate MB/s); too small to judge, continuing"
+    return 0
+  fi
+  if awk -v r="$rate" -v m="$TAPE_MIN_RATE" 'BEGIN { exit !(r >= m) }'; then
+    log "Source read speed: $rate MB/s (minimum $TAPE_MIN_RATE MB/s): OK"
+    return 0
+  fi
+  local msg="source read speed $rate MB/s is below TAPE_MIN_RATE=$TAPE_MIN_RATE MB/s; the drive would shoe-shine"
+  if [[ "$TAPE_SPEED_CHECK" == warn ]]; then
+    log "WARNING: $msg (continuing because TAPE_SPEED_CHECK=warn)"
+  else
+    die "$msg. Stage the data on fast local disk, or override with --no-speed-check / TAPE_SPEED_CHECK=warn"
+  fi
+}
+
+# Filter for rsync's --info=progress2 output on stdin. Passes file lines through,
+# redraws progress on a tty (or prints it every TAPE_PROGRESS_SECS otherwise),
+# warns when throughput stays below TAPE_MIN_RATE, and prints a summary.
+# Throughput is measured from the bytes column over 5s windows: rsync's own
+# rate column is the whole-run average at the end of each file, which hides
+# slow patches. Read timeouts count stalls (no output at all) as slow time.
+monitor_rsync() {
+  local tty=0
+  [[ -t 1 ]] && tty=1
+  gawk -v min_mb="$TAPE_MIN_RATE" -v warn_after="$TAPE_SLOW_WARN_SECS" \
+       -v every="$TAPE_PROGRESS_SECS" -v tty="$tty" '
+    function warn(msg) {
+      printf "%s WARNING: %s\n", strftime("%F %T"), msg > "/dev/stderr"; fflush("/dev/stderr")
+    }
+    function tick(   now, dt, rate) {
+      if (!started || done) return
+      now = systime(); dt = now - t0
+      if (dt < 5) return
+      rate = (bytes - b0) / dt
+      if (min > 0 && rate < min) {
+        slow += dt; total_slow += dt
+        if (slow >= warn_after && now - last_warn >= 600) {
+          warn(sprintf("throughput %.1f MB/s has been below %s MB/s for %ds; the drive is likely shoe-shining (slow source, or many small files)", rate / 1000000, min_mb, slow))
+          last_warn = now
+        }
+      } else {
+        slow = 0
+      }
+      t0 = now; b0 = bytes
+    }
+    function handle(line,   m, now) {
+      if (match(line, /^ *([0-9,]+) +[0-9]+% +[0-9.]+[kMGT]?B\/s/, m)) {
+        now = systime()
+        gsub(/,/, "", m[1]); bytes = m[1] + 0
+        if (!started) { started = now; t0 = now; b0 = bytes }
+        if (line ~ /to-chk=0\//) { tick(); done = now }
+        if (tty) {
+          printf "\r%s", line; inprog = 1
+        } else if ((now - last_print >= every || line ~ /to-chk=0\//) && line != last_line) {
+          print line; last_print = now; last_line = line
+        }
+      } else {
+        if (inprog) { printf "\n"; inprog = 0 }
+        print line
+      }
+      fflush()
+    }
+    BEGIN {
+      # rsync ends progress updates with \r and other lines with \n. A single-
+      # character RS returns records immediately (a regex RS waits for more).
+      RS = "\r"
+      PROCINFO["-", "READ_TIMEOUT"] = 1000; PROCINFO["-", "RETRY"] = 1
+      min = min_mb * 1000000
+      last_warn = -1e9
+      while ((r = getline rec) != 0) {
+        if (r == -2) { tick(); continue }
+        if (r < 0) break
+        n = split(rec, parts, "\n")
+        for (i = 1; i <= n; i++) if (parts[i] != "") handle(parts[i])
+        tick()
+      }
+      if (inprog) printf "\n"
+      if (min > 0 && started && total_slow > 0) {
+        elapsed = (done ? done : systime()) - started
+        warn(sprintf("throughput was below %s MB/s for %ds of %ds (%d%%)", min_mb, total_slow, elapsed, 100 * total_slow / (elapsed > 0 ? elapsed : 1)))
+      }
+    }'
+}
 
 cmd_devices() { "$LTFS_BIN" -o device_list; }
 
@@ -144,7 +302,7 @@ cmd_format() {
 }
 
 cmd_archive() {
-  local dest verify=0 dry=0 space=1
+  local dest verify=0 dry=0 space=1 allow_empty=0 speed=1
   dest="archive-$(date +%Y%m%d-%H%M%S)"
   local excludes=()
   while [[ $# -gt 0 ]]; do
@@ -154,12 +312,30 @@ cmd_archive() {
       --dry-run) dry=1 ;;
       --exclude) excludes+=(--exclude "${2:?--exclude needs a value}"); shift ;;
       --no-space-check) space=0 ;;
+      --allow-empty) allow_empty=1 ;;
+      --no-speed-check) speed=0 ;;
       *) die "unknown archive option: $1" ;;
     esac
     shift
   done
   [[ -d "$TAPE_SOURCE" ]] || die "source $TAPE_SOURCE is not a directory (mount it with -v)"
   [[ "$dest" != /* && "$dest" != *..* ]] || die "--dest must be a simple relative name"
+  # An unmounted NFS/SMB mount point looks like an empty directory; don't
+  # "successfully" archive nothing.
+  if [[ $allow_empty -eq 0 && -z "$(find "$TAPE_SOURCE" -mindepth 1 -print -quit)" ]]; then
+    die "source $TAPE_SOURCE is empty (is the NFS/SMB share mounted?); use --allow-empty to override"
+  fi
+  [[ "$TAPE_MIN_RATE" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "TAPE_MIN_RATE must be a number (MB/s)"
+  local v
+  for v in TAPE_SPEED_TEST_SECS TAPE_SLOW_WARN_SECS TAPE_PROGRESS_SECS; do
+    [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a whole number of seconds (>= 1)"
+  done
+  command -v gawk >/dev/null 2>&1 || die "gawk is required"
+  case "$TAPE_SPEED_CHECK" in fail|warn|off) ;; *) die "TAPE_SPEED_CHECK must be fail, warn or off" ;; esac
+  if [[ $speed -eq 1 && $dry -eq 0 && "$TAPE_SPEED_CHECK" != off ]] \
+     && awk -v m="$TAPE_MIN_RATE" 'BEGIN { exit !(m > 0) }'; then
+    check_source_speed
+  fi
 
   mount_tape
   local target="$TAPE_MOUNT/$dest"
@@ -181,10 +357,21 @@ cmd_archive() {
   [[ $dry -eq 1 ]] && rs+=(--dry-run)
   # shellcheck disable=SC2206
   [[ -n "$RSYNC_EXTRA" ]] && rs+=($RSYNC_EXTRA)
+  # The throughput monitor parses the bytes column, so keep it unscaled
+  rs+=(--no-human-readable)
 
   [[ $dry -eq 1 ]] || mkdir -p "$target"
   log "Copying $TAPE_SOURCE/ -> tape:/$dest/"
-  run_interruptible "${rs[@]}" "$TAPE_SOURCE"/ "$target"/
+  # rsync writes to a FIFO read by the monitor (rather than a pipe) so that
+  # CHILD_PID stays in this shell and SIGTERM still reaches rsync.
+  local fifo_dir; fifo_dir=$(mktemp -d)
+  mkfifo "$fifo_dir/out"
+  monitor_rsync <"$fifo_dir/out" &
+  MON_PID=$!
+  run_interruptible "${rs[@]}" "$TAPE_SOURCE"/ "$target"/ >"$fifo_dir/out"
+  wait "$MON_PID" || true
+  MON_PID=""
+  rm -rf "$fifo_dir"
 
   if [[ $verify -eq 1 && $dry -eq 0 ]]; then
     log "Verifying checksums (reads everything back from tape)..."
@@ -213,7 +400,7 @@ cmd_shell() {
   mount_tape
   log "Tape mounted at $TAPE_MOUNT. Exit the shell to unmount cleanly."
   cd "$TAPE_MOUNT"
-  bash -i || true
+  bash -i 9>&- || true
   cd /
 }
 
@@ -224,7 +411,7 @@ case "$cmd" in
   archive) cmd_archive "$@" ;;
   ls)      cmd_ls "$@" ;;
   shell)   cmd_shell ;;
-  raw)     exec bash -i ;;
+  raw)     exec bash -i 9>&- ;;
   help|-h|--help) usage ;;
-  *)       exec "$cmd" "$@" ;;
+  *)       exec "$cmd" "$@" 9>&- ;;
 esac

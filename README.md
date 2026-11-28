@@ -55,20 +55,81 @@ tape-archive raw                               # shell, no auto-mount (run ltfs 
 TAPE_SOURCE=/var/mnt/other tape-archive archive
 ```
 
-## NFS sources
+## NFS / SMB sources (tape drive on a different host)
 
-Either mount NFS on the host and point `TAPE_SOURCE` at it:
+The container only sees a bind mount, so it doesn't matter what filesystem is behind
+`TAPE_SOURCE`. Mount the share on the tape host and point `TAPE_SOURCE` at it. Use a
+static mount (fstab or a systemd `.mount` unit), not an automount:
 
 ```sh
-sudo mount -t nfs -o ro nas:/export/data /var/mnt/nfs-source
+sudo mount -t nfs -o ro,nfsvers=4.2 nas:/export/data /var/mnt/nfs-source
 ```
 
-or let podman manage it as a named volume (then `TAPE_SOURCE=nfs-source`):
+or let podman mount it as a named volume when the container starts (then
+`TAPE_SOURCE=nfs-source`):
 
 ```sh
 sudo podman volume create --driver local \
-  -o type=nfs -o o=addr=nas.example.lan,ro,nfsvers=4 -o device=:/export/data nfs-source
+  -o type=nfs -o o=addr=nas.example.lan,ro,nfsvers=4.2 -o device=:/export/data nfs-source
 ```
+
+Don't mount NFS inside the image itself: it needs more privileges and adds nothing over
+the podman volume.
+
+Things to get right:
+
+- **Root squash.** The container runs as root, which most NFS servers map to `nobody`, so
+  files that aren't world-readable fail to copy (rsync exits non-zero and the run fails).
+  Export the share read-only without root squash, restricted to the tape host:
+  `/export/data  tapehost.lan(ro,no_root_squash)`. On ZFS:
+  `zfs set sharenfs='ro=@10.0.0.5/32,no_root_squash' pool/data`.
+- **Mount ordering.** If the share isn't mounted, the mount point is just an empty
+  directory. `tapectl archive` refuses an empty source (`--allow-empty` overrides).
+  Also set `RequiresMountsFor=` in `tape-archive.service`, and/or
+  `TAPE_REQUIRE_MOUNT=1` in `/etc/tape-archive.env` so the wrapper refuses to archive
+  unless `TAPE_SOURCE` is a mount point. Set it to a path instead of `1` when `TAPE_SOURCE`
+  is a subdirectory of the share.
+- **Automounts.** A share that autofs mounts after the container starts won't appear inside
+  it (the bind mount would need `rslave` propagation). Use a static mount.
+
+## Throughput and shoe-shining
+
+An LTO drive has to be fed at least its minimum speed-matched rate. Below that it stops,
+rewinds and restarts repeatedly ("shoe-shining"), which is slow and wears the tape and
+heads. The floor is roughly a third of native speed; check your drive's datasheet:
+
+| Generation | Native MB/s | Approx. minimum MB/s |
+|------------|-------------|----------------------|
+| LTO-5      | 140         | 40–50                |
+| LTO-6      | 160         | 40–55                |
+| LTO-7      | 300         | 80–100               |
+| LTO-8      | 360         | ~110                 |
+
+`tapectl archive` guards against this in two ways. Both use `TAPE_MIN_RATE`, in decimal
+MB/s; the default is `50`, and `0` turns both off:
+
+- **Pre-check.** Before the tape is mounted, it reads the source for
+  `TAPE_SPEED_TEST_SECS` (default 20 s) in directory order, small files included. If the
+  rate is below the minimum, it fails without touching the tape. Skip it for one run with
+  `--no-speed-check`. Set `TAPE_SPEED_CHECK=warn` to only log a warning, or `off` to disable
+  it. Recently read data may be cached, which makes the result optimistic; `--exclude`
+  patterns aren't applied to the test; and a source smaller than the test window isn't
+  judged. Read errors during the test (e.g. root squash) are logged.
+- **During the copy.** Throughput is measured from rsync's progress output over 5-second
+  windows, with stalls counted as slow. A warning is logged when it stays
+  below the minimum for `TAPE_SLOW_WARN_SECS` (default 60 s; repeated at most every
+  10 minutes), and a summary at the end says how long it was slow. When not on a terminal
+  (systemd), progress is logged every `TAPE_PROGRESS_SECS` (default 60 s) instead of
+  continuously.
+
+If the source can't keep up:
+
+- **Many small files** are the usual cause: each file costs an NFS round trip and an LTFS
+  index entry. Archiving a tarball of small-file trees is faster and kinder to the drive.
+- **Raise the LTFS write cache.** It is only 50 MiB by default (about 0.4 s at LTO-5 speed).
+  `LTFS_OPTS=max_pool_size=4096,min_pool_size=1024` (sizes in MiB) uses 1–4 GiB of RAM to
+  ride out short slow patches.
+- **Stage to local disk** on the tape host first, then archive from there.
 
 ## Scheduling
 

@@ -47,6 +47,8 @@ RUN dnf install -y \
     net-snmp-libs \
     net-snmp-agent-libs \
     rsync \
+    gawk \
+    findutils \
     util-linux \
     procps-ng \
     && dnf clean all
