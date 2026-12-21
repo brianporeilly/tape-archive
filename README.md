@@ -5,13 +5,23 @@ interactively, from systemd, or from a pipeline.
 
 ## Image
 
-Published to `ghcr.io/brianporeilly/tape-archive` by `.github/workflows/build.yml`:
-`latest` tracks `main` (and is rebuilt weekly for Fedora base updates), and pushing a
-`vX.Y.Z` git tag publishes `X.Y.Z` and `X.Y`.
+Published to `ghcr.io/brianporeilly/tape-archive`:
+
+| Tag                  | Points at                                                      |
+|----------------------|----------------------------------------------------------------|
+| `latest`             | `main`, rebuilt weekly for Fedora package updates              |
+| `X.Y.Z`              | a release (see [Releases](#releases-and-updates))              |
+| `X.Y`, `X`           | the newest release in that line (`X` only from 1.0.0 on)        |
+| `sha-<commit>`       | a specific commit                                              |
+| `pr-<number>`        | a pull request, for testing on a host before merging           |
 
 ```sh
 sudo podman pull ghcr.io/brianporeilly/tape-archive:latest
 ```
+
+Pin `TAPE_IMAGE` to a release (e.g. `:0.1`) if you'd rather updates arrive only when you
+choose. Release images aren't rebuilt weekly, so they only pick up Fedora package updates
+in the next release.
 
 To build locally instead (then set `TAPE_IMAGE=localhost/tape-archive:latest`):
 
@@ -243,6 +253,35 @@ journalctl -u tape-archive -f
 For pipelines, call `tape-archive archive --verify` (non-zero exit on any failure, including
 verification mismatches). Run `sudo systemctl start tape-archive.service` for an on-demand
 run using the same config.
+
+## Releases and updates
+
+Releases are cut by [release-please](https://github.com/googleapis/release-please) from
+[conventional commits](https://www.conventionalcommits.org/):
+
+- PRs are squash-merged, and the PR title becomes the commit message, so the title must
+  be a conventional commit. The `pr-title` check enforces this.
+  - `fix: ...` produces a patch release.
+  - `feat: ...` produces a minor release.
+  - `feat!: ...`, or a `BREAKING CHANGE:` footer, produces a major release. Before 1.0.0
+    it produces a minor release instead.
+  - `docs:`, `ci:` and `chore:` don't produce a release.
+- release-please keeps a "chore(main): release X.Y.Z" PR open with the version bump and
+  `CHANGELOG.md`. Merging it does three things:
+  - tags `vX.Y.Z`
+  - creates the GitHub release
+  - publishes the `X.Y.Z`, `X.Y` and `X` image tags (`.github/workflows/release.yml`)
+- To choose a version yourself, e.g. to go to 1.0.0, add a `Release-As: 1.0.0` footer to a
+  commit message.
+
+[Renovate](https://docs.renovatebot.com/) opens PRs for:
+
+- new Fedora releases (the `FEDORA_VERSION` ARG)
+- new LTFS releases (`LTFS_REF`)
+- GitHub Actions versions
+
+Fedora and LTFS updates change the image, so they're titled `fix(deps): ...` and produce a
+patch release when merged. Action updates are `ci(deps): ...` and don't.
 
 ## Notes
 

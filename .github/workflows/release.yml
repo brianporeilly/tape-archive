@@ -1,0 +1,48 @@
+name: release
+
+# release-please keeps a release PR open that collects conventional commits on
+# main (feat: -> minor, fix: -> patch, feat!: / BREAKING CHANGE -> major).
+# Merging that PR tags vX.Y.Z, creates the GitHub release, and the image job
+# below publishes X.Y.Z, X.Y (and X from 1.0.0 on) to GHCR.
+#
+# The image is built here, by calling build.yml, rather than by build.yml
+# reacting to the tag: tags created with the default GITHUB_TOKEN don't
+# trigger other workflows.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          # Optional: a fine-grained PAT or GitHub App token (contents + pull
+          # requests: write) makes CI run on the release PR. With the default
+          # token, workflows don't trigger on PRs it opens.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+
+  image:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.release-please.outputs.tag_name }}
+      version: ${{ needs.release-please.outputs.version }}
