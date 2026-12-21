@@ -254,6 +254,33 @@ For pipelines, call `tape-archive archive --verify` (non-zero exit on any failur
 verification mismatches). Run `sudo systemctl start tape-archive.service` for an on-demand
 run using the same config.
 
+## Development
+
+PRs run:
+
+- **shellcheck** on the scripts, and **actionlint** on the workflows.
+- **An image build and smoke test.** The image is pushed as `pr-<number>`.
+- **Integration tests** (`tests/run.sh`), run inside the built image. They drive `tapectl`
+  end to end, with a fake `ltfs` that bind-mounts a directory instead of a drive. They
+  cover:
+  - archive and `--verify`, including verify catching a difference
+  - the empty-source guard
+  - setting validation
+  - the speed check in fail, warn and off modes
+  - slow-transfer warnings
+  - SIGTERM mid-copy, and during a busy unmount
+- **renovate-config-validator**, when `renovate.json` changes.
+- **A PR title check** (see below).
+
+To run the integration tests locally:
+
+```sh
+podman build -t tape-archive:ci .
+sudo podman run --rm --privileged -v "$PWD/tests:/tests:ro,Z" --entrypoint /tests/run.sh tape-archive:ci
+# or directly on a Linux host with rsync and gawk, as root; an optional filter picks tests:
+sudo TAPECTL="$PWD/tapectl" tests/run.sh sigterm
+```
+
 ## Releases and updates
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please) from
