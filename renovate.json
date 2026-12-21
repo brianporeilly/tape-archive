@@ -9,13 +9,14 @@
   ],
   "customManagers": [
     {
-      "description": "LTFS_REF, pinned with a '# renovate:' comment in the Containerfile (the Fedora ARG is handled by the built-in dockerfile manager)",
+      "description": "Versions pinned with a '# renovate:' comment: LTFS_REF in the Containerfile, tool versions in workflows (the Fedora ARG is handled by the built-in dockerfile manager)",
       "customType": "regex",
       "managerFilePatterns": [
-        "/(^|/)Containerfile$/"
+        "/(^|/)Containerfile$/",
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
       ],
       "matchStrings": [
-        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+ARG \\w+=(?<currentValue>\\S+)"
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+(?:ARG \\w+=|\\w+: )(?<currentValue>\\S+)"
       ]
     }
   ],
@@ -48,6 +49,16 @@
         "github-actions"
       ],
       "semanticCommitType": "ci"
+    },
+    {
+      "description": "The Renovate version used to validate renovate.json: CI-only, and released daily, so update monthly",
+      "matchDepNames": [
+        "renovate"
+      ],
+      "semanticCommitType": "ci",
+      "schedule": [
+        "* 0-3 1 * *"
+      ]
     }
   ]
 }
