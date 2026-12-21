@@ -92,6 +92,106 @@ Things to get right:
 - **Automounts.** A share that autofs mounts after the container starts won't appear inside
   it (the bind mount would need `rslave` propagation). Use a static mount.
 
+## Walkthrough: NAS on one host, tape drive on another
+
+An end-to-end example. The tape host runs Fedora CoreOS at `10.0.0.20`, and the NAS
+exports the ZFS dataset `tank/data` as `nas.lan:/tank/data`. Substitute your own names and
+addresses.
+
+**1. On the NAS: export read-only, without root squash, to the tape host only.**
+
+Plain Linux `/etc/exports`, then `exportfs -ra`:
+
+```
+/tank/data  10.0.0.20(ro,no_root_squash,no_subtree_check)
+```
+
+With ZFS-managed shares:
+
+```sh
+zfs set sharenfs='ro=@10.0.0.20/32,no_root_squash' tank/data
+```
+
+On TrueNAS, set "Maproot User" to `root` on the share and limit it to the tape host's IP.
+
+**2. On the tape host: a static NFS mount as a systemd unit.** The unit's file name has to
+match the mount path, so `/var/mnt/nas` is `var-mnt-nas.mount`:
+
+```ini
+# /etc/systemd/system/var-mnt-nas.mount
+[Unit]
+Description=NAS data (read-only) for tape archiving
+After=network-online.target
+Wants=network-online.target
+
+[Mount]
+What=nas.lan:/tank/data
+Where=/var/mnt/nas
+Type=nfs
+Options=ro,nfsvers=4.2,hard,nconnect=4,_netdev
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo mkdir -p /var/mnt/nas
+sudo systemctl daemon-reload
+sudo systemctl enable --now var-mnt-nas.mount
+sudo ls /var/mnt/nas    # should list files and directories even if they aren't world-readable
+```
+
+`nconnect=4` opens several TCP connections to the NAS, which helps throughput on 10 GbE.
+
+**3. `/etc/tape-archive.env`:**
+
+```sh
+TAPE_IMAGE=ghcr.io/brianporeilly/tape-archive:latest
+TAPE_DEVICE=/dev/sg1
+TAPE_SOURCE=/var/mnt/nas
+TAPE_REQUIRE_MOUNT=1
+TAPE_MIN_RATE=50
+LTFS_OPTS=max_pool_size=4096,min_pool_size=1024
+```
+
+If you only archive a subfolder, use `TAPE_SOURCE=/var/mnt/nas/photos` with
+`TAPE_REQUIRE_MOUNT=/var/mnt/nas`. The `LTFS_OPTS` line gives LTFS a 1–4 GiB write buffer.
+
+**4. Make the timer-driven job wait for the mount.** Run
+`sudo systemctl edit tape-archive.service` and add:
+
+```ini
+[Unit]
+RequiresMountsFor=/var/mnt/nas
+```
+
+**5. First run:**
+
+```sh
+tape-archive devices
+tape-archive format --force --label ARC001     # new tape only: erases everything on it
+tape-archive archive --dry-run                 # checks the mount and what rsync would copy
+tape-archive archive --verify --dest 2026-11-full
+```
+
+`--dry-run` skips the speed test. The first real run checks the NAS read speed before it
+touches the tape. Don't archive while the pool is resilvering or scrubbing, because the
+backup competes with it for the disks.
+
+**Optional: archive from a ZFS snapshot.** Files that change during a multi-hour copy can
+end up on tape half-written. Copying from a snapshot avoids that:
+
+```sh
+# on the NAS
+zfs snapshot tank/data@tape-2026-11
+# on the tape host
+TAPE_SOURCE=/var/mnt/nas/.zfs/snapshot/tape-2026-11 TAPE_REQUIRE_MOUNT=/var/mnt/nas \
+  tape-archive archive --verify --dest 2026-11-full
+```
+
+This only works if the NAS lets NFS clients see the `.zfs` directory. That usually works,
+but some NAS setups hide it.
+
 ## Throughput and shoe-shining
 
 An LTO drive has to be fed at least its minimum speed-matched rate. Below that it stops,
