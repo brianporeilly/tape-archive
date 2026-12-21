@@ -3,6 +3,7 @@ ARG FEDORA_VERSION=44
 FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS build
 
 # Reference LTFS release to build (tag, branch, or commit)
+# renovate: datasource=github-tags depName=LinearTapeFileSystem/ltfs
 ARG LTFS_REF=v2.4.9.0-10523
 
 # LTFS build prerequisites
