@@ -1,0 +1,53 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "customManagers": [
+    {
+      "description": "LTFS_REF, pinned with a '# renovate:' comment in the Containerfile (the Fedora ARG is handled by the built-in dockerfile manager)",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/(^|/)Containerfile$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+ARG \\w+=(?<currentValue>\\S+)"
+      ]
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "LTFS tags look like v2.4.9.1-10524 (and v2.4.7-10514)",
+      "matchDepNames": [
+        "LinearTapeFileSystem/ltfs"
+      ],
+      "versioning": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)(?:\\.(?<build>\\d+))?-(?<revision>\\d+)$"
+    },
+    {
+      "description": "Fedora base image: only plain release numbers (not rawhide, latest or arch-suffixed tags)",
+      "matchDepNames": [
+        "registry.fedoraproject.org/fedora"
+      ],
+      "allowedVersions": "/^\\d+$/"
+    },
+    {
+      "description": "Fedora and LTFS updates change the shipped image, so they are fix: commits and cut a patch release",
+      "matchManagers": [
+        "custom.regex",
+        "dockerfile"
+      ],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "Action updates don't change the image",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "semanticCommitType": "ci"
+    }
+  ]
+}
