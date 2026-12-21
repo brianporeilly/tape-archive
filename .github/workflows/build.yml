@@ -35,7 +35,12 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: shellcheck
-        run: shellcheck tapectl tape-archive
+        run: shellcheck -x tapectl tape-archive tests/run.sh tests/bin/ltfs tests/slowbin/cat
+
+      - name: actionlint
+        uses: docker://rhysd/actionlint:1.7.12
+        with:
+          args: -color
 
   image:
     needs: lint
@@ -77,6 +82,15 @@ jobs:
           docker run --rm tape-archive:ci help
           docker run --rm tape-archive:ci ltfs --version
           docker run --rm tape-archive:ci mkltfs --version
+
+      # tapectl end to end, with a fake ltfs (bind mount) in place of a drive;
+      # --privileged is needed for the mounts
+      - name: Integration tests
+        run: >-
+          docker run --rm --privileged
+          -v "$PWD/tests:/tests:ro"
+          --entrypoint /tests/run.sh
+          tape-archive:ci
 
       - if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: docker/login-action@v4

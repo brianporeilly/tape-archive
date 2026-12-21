@@ -1,0 +1,14 @@
+#!/bin/bash
+# Stand-in for ltfs in tests: "mounts" the tape by bind-mounting a directory,
+# so files survive the unmount and can be checked afterwards.
+set -euo pipefail
+if [[ "${1:-}" == -o ]]; then
+  echo "fake-ltfs: device list: ${FAKE_TAPE_STORE:?}"
+  exit 0
+fi
+mkdir -p "${FAKE_TAPE_STORE:?}"
+mount --bind "$FAKE_TAPE_STORE" "$1"
+# Optionally keep the mount busy for a while, like a process with a file open
+if [[ -n "${FAKE_TAPE_BUSY_SECS:-}" ]]; then
+  ( cd "$1" && exec sleep "$FAKE_TAPE_BUSY_SECS" ) </dev/null >/dev/null 2>&1 9>&- &
+fi

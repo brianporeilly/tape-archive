@@ -1,0 +1,3 @@
+#!/bin/bash
+# Stand-in for cat that reads nothing, so the source speed test measures ~0 MB/s
+sleep 60
