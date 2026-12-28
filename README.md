@@ -57,6 +57,7 @@ tape-archive format --force --label ARC001     # DESTROYS tape contents
 tape-archive archive --dry-run                 # preview
 tape-archive archive --verify                  # copy, checksum-verify, unmount
 tape-archive archive --dest 2026-photos --exclude '*.tmp'
+tape-archive info                              # label, barcode, capacity, health (read-only)
 tape-archive ls                                # read-only listing
 tape-archive shell                             # mounted tape, interactive; clean unmount on exit
 tape-archive raw                               # shell, no auto-mount (run ltfs yourself)
@@ -309,6 +310,40 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
 
 Fedora and LTFS updates change the image, so they're titled `fix(deps): ...` and produce a
 patch release when merged. Action updates are `ci(deps): ...` and don't.
+
+## Checking a tape
+
+`tape-archive info` mounts the tape read-only and prints what LTFS reports about it, then
+unmounts:
+
+```
+Volume
+  Label:                    ARC001
+  Barcode:                  ARC001L5
+  Volume serial:            ARC001
+  UUID:                     1b2c3d4e-...
+  Formatted:                2026-12-01T10:00:00.000000000Z
+  ...
+Capacity (data partition)
+  Total:                    1430000 MiB (1.50 TB)
+  Free:                     1072500 MiB (1.12 TB)
+  Used:                     357500 MiB (0.37 TB) 25%
+Health
+  Tape alerts:              none
+  Loads:                    12
+  MB written / read:        400000 / 380000
+  Write errors (rec/perm):  3 / 0
+  Read errors (rec/perm):   1 / 0
+```
+
+- **Label** is the name set with `format --label`.
+- **Barcode** comes from the cartridge memory. Fields LTFS can't report show as `-`.
+- **Tape alerts** that aren't `none` are TapeAlert flags raised by the drive.
+- **Permanent write errors** also log a warning: consider retiring that cartridge.
+
+The values are LTFS's `user.ltfs.*` extended attributes on the root of the mount. Inside
+`tape-archive shell` you can read any of them, e.g.
+`getfattr -n user.ltfs.volumeName /mnt/tape`.
 
 ## Notes
 

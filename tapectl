@@ -42,6 +42,8 @@ Commands:
       --no-space-check       Skip the free-space check
       --allow-empty          Don't fail when TAPE_SOURCE is empty
       --no-speed-check       Skip the source read-speed pre-check
+  info                       Mount read-only and show the tape's label, barcode,
+                             capacity and health counters
   ls [PATH]                  Mount read-only and list tape contents
   shell                      Mount the tape and open an interactive shell;
                              tape is cleanly unmounted when you exit
@@ -232,8 +234,10 @@ monitor_rsync() {
       }
       t0 = now; b0 = bytes
     }
+    # Progress lines look like "  2,097,152  16%  1.95MB/s  0:00:05" (rsync 3.2)
+    # or "  2097152B  16%  2050033B/s  0:00:05" (newer rsync, --no-h)
     function handle(line,   m, now) {
-      if (match(line, /^ *([0-9,]+) +[0-9]+% +[0-9.]+[kMGT]?B\/s/, m)) {
+      if (match(line, /^ *([0-9,]+)B? +[0-9]+% +[0-9.]+[kMGT]?B\/s/, m)) {
         now = systime()
         gsub(/,/, "", m[1]); bytes = m[1] + 0
         if (!started) { started = now; t0 = now; b0 = bytes }
@@ -391,6 +395,61 @@ cmd_archive() {
   log "Archive complete: /$dest"
 }
 
+# LTFS exposes volume and cartridge details as virtual extended attributes
+# (user.ltfs.*) on the root of the mount. Capacities are in MiB.
+tape_attr() {
+  # Empty when LTFS can't report it (e.g. no cartridge memory), not a failure
+  getfattr --only-values --absolute-names -n "user.ltfs.$1" "$TAPE_MOUNT" 2>/dev/null || true
+}
+
+cmd_info() {
+  command -v getfattr >/dev/null 2>&1 || die "getfattr is required (attr package)"
+  mount_tape ro
+  local v total free alert
+  row() { printf '  %-25s %s\n' "$1" "${2:--}"; }
+  # MiB -> "N MiB (X.XX TB)"
+  size() {
+    [[ "$1" =~ ^[0-9]+$ ]] || { echo "${1:-}"; return; }
+    awk -v m="$1" 'BEGIN { printf "%d MiB (%.2f TB)", m, m * 1048576 / 1e12 }'
+  }
+
+  echo "Volume"
+  row "Label:"         "$(tape_attr volumeName)"
+  row "Barcode:"       "$(tape_attr mamBarcode)"
+  row "Volume serial:" "$(tape_attr volumeSerial)"
+  row "UUID:"          "$(tape_attr volumeUUID)"
+  row "Formatted:"     "$(tape_attr volumeFormatTime)"
+  row "Block size:"    "$(tape_attr volumeBlocksize)"
+  row "Compression:"   "$(tape_attr volumeCompression)"
+  row "Encrypted:"     "$(tape_attr mediaEncrypted)"
+
+  echo "Capacity (data partition)"
+  total=$(tape_attr mediaDataPartitionTotalCapacity)
+  free=$(tape_attr mediaDataPartitionAvailableSpace)
+  row "Total:" "$(size "$total")"
+  row "Free:"  "$(size "$free")"
+  if [[ "$total" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] && (( total > 0 )); then
+    row "Used:" "$(size $((total - free))) $(( (total - free) * 100 / total ))%"
+  fi
+
+  echo "Health"
+  alert=$(tape_attr mediaStorageAlert)
+  if [[ "$alert" =~ ^0x0+$ ]]; then
+    row "Tape alerts:" "none"
+  else
+    [[ -z "$alert" ]] || alert="$alert (non-zero: check the TapeAlert flags)"
+    row "Tape alerts:" "$alert"
+  fi
+  row "Loads:"                   "$(tape_attr mediaLoads)"
+  row "MB written / read:"       "$(tape_attr mediaMBWritten) / $(tape_attr mediaMBRead)"
+  row "Write errors (rec/perm):" "$(tape_attr mediaRecoveredWriteErrors) / $(tape_attr mediaPermanentWriteErrors)"
+  row "Read errors (rec/perm):"  "$(tape_attr mediaRecoveredReadErrors) / $(tape_attr mediaPermanentReadErrors)"
+  v=$(tape_attr mediaPermanentWriteErrors)
+  if [[ "$v" =~ ^[1-9][0-9]*$ ]]; then
+    log "WARNING: this cartridge has $v permanent write error(s); consider retiring it"
+  fi
+}
+
 cmd_ls() {
   mount_tape ro
   ls -lah "$TAPE_MOUNT/${1:-}"
@@ -409,6 +468,7 @@ case "$cmd" in
   devices) cmd_devices ;;
   format)  cmd_format "$@" ;;
   archive) cmd_archive "$@" ;;
+  info)    cmd_info ;;
   ls)      cmd_ls "$@" ;;
   shell)   cmd_shell ;;
   raw)     exec bash -i 9>&- ;;

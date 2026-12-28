@@ -79,9 +79,12 @@ t() {
   local name="$1"; shift
   [[ -z "$FILTER" || "$name" == *"$FILTER"* ]] || return 0
   setup
-  # Not in an if: bash ignores set -e in a subshell used as a condition
-  local rc=0
-  ( set -e; "$@" ) || rc=$?
+  # Not in an if or before || / &&: bash ignores set -e in a subshell used
+  # as a condition, so the first failed check wouldn't stop the test. This
+  # shell doesn't use set -e, so a failing subshell just sets $?.
+  local rc
+  ( set -e; "$@" )
+  rc=$?
   if [[ $rc -eq 0 ]]; then
     PASS=$((PASS + 1)); echo "ok   $name"
   else
@@ -141,6 +144,56 @@ test_bad_dest() {
   run archive --dest ../escape
   expect_fail
   expect_log "simple relative name"
+}
+
+# ------------------------------------------------------------------ info
+
+# LTFS exposes these as virtual xattrs on the mount root; the fake tape is a
+# bind mount of $FAKE_TAPE_STORE, so set them there
+set_tape_attrs() {
+  local kv
+  for kv in "$@"; do
+    # Quoted so setfattr stores text (it reads a bare 0x... as hex bytes)
+    setfattr -n "user.ltfs.${kv%%=*}" -v "\"${kv#*=}\"" "$WORK/store" \
+      || { echo "cannot set user xattrs on $WORK/store (filesystem without user xattr support?)" >&2; return 1; }
+  done
+}
+
+test_info() {
+  set_tape_attrs volumeName=ARC001 mamBarcode=ARC001L5 volumeSerial=ARC001 \
+    volumeUUID=1b2c3d4e-0000-4000-8000-000000000001 volumeFormatTime=2026-12-01T10:00:00.000000000Z \
+    volumeBlocksize=524288 volumeCompression=1 mediaEncrypted=false \
+    mediaDataPartitionTotalCapacity=1430000 mediaDataPartitionAvailableSpace=1072500 \
+    mediaStorageAlert=0x0000000000000000 mediaLoads=12 mediaMBWritten=400000 mediaMBRead=380000 \
+    mediaRecoveredWriteErrors=3 mediaPermanentWriteErrors=0 mediaRecoveredReadErrors=1 mediaPermanentReadErrors=0
+  run info
+  expect_rc 0
+  expect_log "Label: *ARC001$"
+  expect_log "Barcode: *ARC001L5"
+  expect_log "UUID: *1b2c3d4e-0000-4000-8000-000000000001"
+  expect_log "Total: *1430000 MiB (1.50 TB)"
+  expect_log "Free: *1072500 MiB (1.12 TB)"
+  expect_log "Used: *357500 MiB (0.37 TB) 25%"
+  expect_log "Tape alerts: *none"
+  expect_log "Loads: *12"
+  expect_log "Write errors (rec/perm): *3 / 0"
+  expect_no_log "WARNING"
+  expect_log "Unmounted."
+  expect_unmounted
+}
+
+# Attributes LTFS can't report (e.g. no cartridge memory) show as "-"
+test_info_missing_attrs() {
+  set_tape_attrs volumeName=ARC002 mediaStorageAlert=0x0000000000000004 mediaPermanentWriteErrors=2
+  run info
+  expect_rc 0
+  expect_log "Label: *ARC002$"
+  expect_log "Barcode: *-$"
+  expect_log "Total: *-$"
+  expect_no_log "Used:"
+  expect_log "Tape alerts: *0x0000000000000004 (non-zero"
+  expect_log "2 permanent write error(s)"
+  expect_unmounted
 }
 
 # ---------------------------------------------------------- empty source
@@ -221,6 +274,10 @@ test_slow_transfer_warns() {
   expect_rc 0
   expect_log "has been below 10 MB/s"
   expect_log "throughput was below 10 MB/s for"
+  # Not on a tty: progress is logged every TAPE_PROGRESS_SECS (60s) plus the
+  # final line, not once a second
+  local n; n=$(grep -c '% ' "$LOG" || true)
+  (( n <= 3 )) || { echo "expected at most 3 progress lines, got $n" >&2; return 1; }
   expect_on_tape
 }
 
