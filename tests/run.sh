@@ -274,6 +274,10 @@ test_slow_transfer_warns() {
   expect_rc 0
   expect_log "has been below 10 MB/s"
   expect_log "throughput was below 10 MB/s for"
+  # Not on a tty: progress is logged every TAPE_PROGRESS_SECS (60s) plus the
+  # final line, not once a second
+  local n; n=$(grep -c '% ' "$LOG" || true)
+  (( n <= 3 )) || { echo "expected at most 3 progress lines, got $n" >&2; return 1; }
   expect_on_tape
 }
 

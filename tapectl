@@ -234,8 +234,10 @@ monitor_rsync() {
       }
       t0 = now; b0 = bytes
     }
+    # Progress lines look like "  2,097,152  16%  1.95MB/s  0:00:05" (rsync 3.2)
+    # or "  2097152B  16%  2050033B/s  0:00:05" (newer rsync, --no-h)
     function handle(line,   m, now) {
-      if (match(line, /^ *([0-9,]+) +[0-9]+% +[0-9.]+[kMGT]?B\/s/, m)) {
+      if (match(line, /^ *([0-9,]+)B? +[0-9]+% +[0-9.]+[kMGT]?B\/s/, m)) {
         now = systime()
         gsub(/,/, "", m[1]); bytes = m[1] + 0
         if (!started) { started = now; t0 = now; b0 = bytes }
