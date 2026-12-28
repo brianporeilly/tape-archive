@@ -52,6 +52,7 @@ RUN dnf install -y \
     findutils \
     util-linux \
     procps-ng \
+    attr \
     && dnf clean all
 
 COPY --from=build /usr/local/ /usr/local/
